@@ -155,14 +155,19 @@ func cheaper(a, b pricedModel) bool {
 	return a.id < b.id
 }
 
-// modelFamily strips the provider prefix from an upstream model id so that
-// "ag/claude-opus-5-5", "cc/claude-opus-5-5" and "az/claude-opus-5-5" collapse
-// to one family. A nested id keeps its last segment as the family.
+// modelFamily reduces an upstream model id to a family key that collapses the
+// same model sold by different providers into one group, so perFamily picks a
+// single cheapest reseller. It lowercases and treats '.', '_' and '-' as equal,
+// which is what folds "az/DeepSeek-V4.1-Flash" and "cb/deepseek-v4.1-flash"
+// (same model, different providers) together, and "claude-haiku-5.5" (kiro)
+// with "claude-haiku-5-5" (cc).
 func modelFamily(id string) string {
+	base := id
 	if i := strings.LastIndex(id, "/"); i >= 0 {
-		return id[i+1:]
+		base = id[i+1:]
 	}
-	return id
+	base = strings.ToLower(base)
+	return strings.NewReplacer(".", "-", "_", "-").Replace(base)
 }
 
 // fetchUpstreamModels GETs <baseURL>/models with the upstream key and decodes the
