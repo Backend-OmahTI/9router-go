@@ -28,3 +28,10 @@ Verified with unit tests (`internal/bootstrap`, `internal/portal`), a full
 boot with the env vars created the keys with the exact micro-dollar ceiling and
 `hardCutoff=1`, the upstream node/connection persisted, `/portal` served, and a
 second boot created nothing (idempotent).
+
+- **`TES_COMBO` — one friendly name, cheapest-first.** Builds a combo (e.g.
+  `tes`) from the upstream's live `/v1/models` catalog: one cheapest provider
+  per model family, ordered by blended price, with strategy `cascade` so a
+  request always starts at the least-expensive member and escalates on failure.
+  Idempotent (an existing combo of that name is left untouched). This lets a
+  teammate call `model: "tes"` instead of a long `prefix/provider/model` id.

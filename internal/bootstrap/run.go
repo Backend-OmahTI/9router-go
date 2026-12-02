@@ -19,6 +19,9 @@ const (
 	EnvUpstream = "INFERHUB_UPSTREAM"
 	// EnvMembers is the JSON array of MemberSpec the gateway provisions.
 	EnvMembers = "MEMBER_KEYS"
+	// EnvCombo is a JSON ComboSpec: a friendly combo name (e.g. "tes") whose
+	// members are chosen cheapest-first from the upstream's live catalog.
+	EnvCombo = "TES_COMBO"
 )
 
 // RunFromEnv provisions the upstream node and member keys declared in the
@@ -33,37 +36,46 @@ func RunFromEnv(ctx context.Context, repo *db.Repo) {
 	if repo == nil {
 		return
 	}
+	var upstream UpstreamSpec
+	haveUpstream := false
 	if raw := strings.TrimSpace(os.Getenv(EnvUpstream)); raw != "" {
-		var spec UpstreamSpec
-		if err := json.Unmarshal([]byte(raw), &spec); err != nil {
+		if err := json.Unmarshal([]byte(raw), &upstream); err != nil {
 			log.Error("bootstrap", "INFERHUB_UPSTREAM is not valid JSON; skipping", "error", err)
-		} else if nc, cc, err := ProvisionUpstream(ctx, repo, spec); err != nil {
+		} else if nc, cc, err := ProvisionUpstream(ctx, repo, upstream); err != nil {
 			log.Error("bootstrap", "provision upstream failed", "error", err)
 		} else {
-			log.Info("bootstrap", "upstream ready", "prefix", spec.Prefix, "nodeCreated", nc, "connectionCreated", cc)
+			haveUpstream = true
+			log.Info("bootstrap", "upstream ready", "prefix", upstream.Prefix, "nodeCreated", nc, "connectionCreated", cc)
 		}
 	}
 	if raw := strings.TrimSpace(os.Getenv(EnvMembers)); raw != "" {
 		specs, err := parseMembers(raw)
 		if err != nil {
 			log.Error("bootstrap", "MEMBER_KEYS is not valid JSON; skipping", "error", err)
-			return
-		}
-		results, err := ProvisionMembers(ctx, repo, specs)
-		if err != nil {
+		} else if results, err := ProvisionMembers(ctx, repo, specs); err != nil {
 			log.Error("bootstrap", "provision members failed", "error", err)
-			return
-		}
-		for _, r := range results {
-			switch {
-			case r.Created:
-				// The generated secret is shown exactly once, here, in the
-				// boot log. An operator who needs to hand it to a teammate
-				// either reads it now or sets an explicit `key` in the spec.
-				log.Info("bootstrap", "member key created", "name", r.Name, "id", r.KeyID, "secret", r.Secret)
-			case r.Skipped:
-				log.Info("bootstrap", "member key skipped", "name", r.Name, "reason", r.Reason)
+		} else {
+			for _, r := range results {
+				switch {
+				case r.Created:
+					// The generated secret is shown exactly once, here, in the
+					// boot log. An operator who needs to hand it to a teammate
+					// either reads it now or sets an explicit `key` in the spec.
+					log.Info("bootstrap", "member key created", "name", r.Name, "id", r.KeyID, "secret", r.Secret)
+				case r.Skipped:
+					log.Info("bootstrap", "member key skipped", "name", r.Name, "reason", r.Reason)
+				}
 			}
+		}
+	}
+	if raw := strings.TrimSpace(os.Getenv(EnvCombo)); raw != "" {
+		var spec ComboSpec
+		if err := json.Unmarshal([]byte(raw), &spec); err != nil {
+			log.Error("bootstrap", "TES_COMBO is not valid JSON; skipping", "error", err)
+		} else if !haveUpstream {
+			log.Error("bootstrap", "TES_COMBO needs INFERHUB_UPSTREAM to build from; skipping")
+		} else if err := ProvisionCombo(ctx, repo, spec, upstream); err != nil {
+			log.Error("bootstrap", "provision combo failed", "error", err)
 		}
 	}
 }
