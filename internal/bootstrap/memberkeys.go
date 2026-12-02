@@ -60,11 +60,20 @@ type Result struct {
 	KeyID   string
 	Secret  string // populated only when the provisioner generated it
 	Created bool
+	Updated bool // an existing key was reconciled (budget/allowlist re-applied)
 	Skipped bool
 	Reason  string // why it was skipped, when Skipped
 }
 
-// ProvisionMembers creates any MEMBER_KEYS entry that does not already exist.
+// ProvisionMembers converges the MEMBER_KEYS list onto the key store.
+//
+// A name that does not exist yet is created (secret from the spec, or generated
+// and reported once). A name that already exists is RECONCILED: the budget and
+// model allowlist from the spec are re-applied to the existing key, so a spec
+// edit (e.g. adding the combo allowlist) reaches keys a previous boot created —
+// without rotating a secret a teammate is already using. Reconciliation is
+// additive per field: an entry that omits the budget leaves the stored one alone,
+// and an entry that omits allowedModels leaves the stored allowlist alone.
 //
 // A blank name is a configuration error and is reported per-entry rather than
 // failing the whole boot: one typo in one teammate's row must not stop the
@@ -78,12 +87,13 @@ func ProvisionMembers(ctx context.Context, store KeyStore, specs []MemberSpec) (
 	if err != nil {
 		return nil, fmt.Errorf("bootstrap: list existing keys: %w", err)
 	}
-	seen := make(map[string]bool, len(existing)+len(specs))
+	byName := make(map[string]*models.APIKey, len(existing))
 	for _, k := range existing {
 		if k != nil && k.Name != nil {
-			seen[strings.TrimSpace(*k.Name)] = true
+			byName[strings.TrimSpace(*k.Name)] = k
 		}
 	}
+	used := make(map[string]bool, len(specs))
 
 	results := make([]Result, 0, len(specs))
 	for i, spec := range specs {
@@ -95,12 +105,13 @@ func ProvisionMembers(ctx context.Context, store KeyStore, specs []MemberSpec) (
 			results = append(results, res)
 			continue
 		}
-		if seen[name] {
+		if used[name] {
 			res.Skipped = true
-			res.Reason = "key with this name already exists"
+			res.Reason = "duplicate name in MEMBER_KEYS"
 			results = append(results, res)
 			continue
 		}
+		used[name] = true
 
 		micros, err := parseUSDtoMicros(spec.BudgetUSD)
 		if err != nil {
@@ -112,6 +123,30 @@ func ProvisionMembers(ctx context.Context, store KeyStore, specs []MemberSpec) (
 		period := normalizePeriod(spec.Period)
 		hardCutoff := boolOr(spec.HardCutoff, true)
 		alertPct := intOr(spec.AlertPct, 80)
+
+		// Reconcile an existing key: re-apply the fields the spec declares.
+		if cur := byName[name]; cur != nil {
+			res.KeyID = cur.ID
+			if spec.BudgetUSD != "" || strings.TrimSpace(spec.Period) != "" || spec.HardCutoff != nil || spec.AlertPct != nil {
+				if err := store.SetApiKeyPeriodBudget(cur.ID, micros, 0, period, alertPct, hardCutoff); err != nil {
+					res.Skipped = true
+					res.Reason = "reconcile budget: " + err.Error()
+					results = append(results, res)
+					continue
+				}
+			}
+			if len(spec.AllowedModels) > 0 {
+				if err := store.SetAllowedModels(cur.ID, spec.AllowedModels); err != nil {
+					res.Skipped = true
+					res.Reason = "reconcile allowlist: " + err.Error()
+					results = append(results, res)
+					continue
+				}
+			}
+			res.Updated = true
+			results = append(results, res)
+			continue
+		}
 
 		secret := strings.TrimSpace(spec.Key)
 		generated := secret == ""
@@ -146,7 +181,6 @@ func ProvisionMembers(ctx context.Context, store KeyStore, specs []MemberSpec) (
 			}
 		}
 
-		seen[name] = true
 		res.KeyID = id
 		res.Created = true
 		if generated {

@@ -62,6 +62,8 @@ func RunFromEnv(ctx context.Context, repo *db.Repo) {
 					// boot log. An operator who needs to hand it to a teammate
 					// either reads it now or sets an explicit `key` in the spec.
 					log.Info("bootstrap", "member key created", "name", r.Name, "id", r.KeyID, "secret", r.Secret)
+				case r.Updated:
+					log.Info("bootstrap", "member key reconciled (budget/allowlist re-applied)", "name", r.Name, "id", r.KeyID)
 				case r.Skipped:
 					log.Info("bootstrap", "member key skipped", "name", r.Name, "reason", r.Reason)
 				}

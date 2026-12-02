@@ -35,3 +35,10 @@ second boot created nothing (idempotent).
   request always starts at the least-expensive member and escalates on failure.
   Idempotent (an existing combo of that name is left untouched). This lets a
   teammate call `model: "tes"` instead of a long `prefix/provider/model` id.
+
+- **Reconcile existing member keys.** `MEMBER_KEYS` now re-applies the budget and
+  model allowlist to a key whose name already exists (previously such a key was
+  skipped entirely). This is what lets a spec edit — e.g. adding the combo
+  allowlist — reach keys an earlier boot created, without rotating the secret a
+  teammate is already using. Per field: an entry that omits the budget or the
+  allowlist leaves the stored value alone.

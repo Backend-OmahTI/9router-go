@@ -106,9 +106,9 @@ func TestProvisionMembers(t *testing.T) {
 	hard := true
 	specs := []MemberSpec{
 		{Name: "Aliya", BudgetUSD: "3.236", Period: "total", HardCutoff: &hard, AllowedModels: []string{"claude-opus-5-5"}},
-		{Name: "Bimo", BudgetUSD: "3.236"}, // already exists -> skipped
-		{Name: "", BudgetUSD: "1"},         // blank name -> skipped
-		{Name: "Rafa", BudgetUSD: "-5"},    // bad budget -> skipped
+		{Name: "Bimo", BudgetUSD: "3.236", AllowedModels: []string{"gpt-6.2-astra"}}, // already exists -> reconciled
+		{Name: "", BudgetUSD: "1"},      // blank name -> skipped
+		{Name: "Rafa", BudgetUSD: "-5"}, // bad budget -> skipped
 	}
 
 	results, err := ProvisionMembers(context.Background(), store, specs)
@@ -132,8 +132,11 @@ func TestProvisionMembers(t *testing.T) {
 		t.Errorf("Aliya allowlist not written")
 	}
 
-	if !results[1].Skipped || results[1].Created {
-		t.Errorf("Bimo should be skipped (already exists), got %+v", results[1])
+	if !results[1].Updated || results[1].Created {
+		t.Errorf("Bimo should be reconciled (existing key), got %+v", results[1])
+	}
+	if len(store.allowlists[results[1].KeyID]) != 1 {
+		t.Errorf("Bimo allowlist should be re-applied on reconcile")
 	}
 	if !results[2].Skipped {
 		t.Errorf("blank name should be skipped, got %+v", results[2])
