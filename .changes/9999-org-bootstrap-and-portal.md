@@ -1,0 +1,30 @@
+### Organisation bootstrap (env-seeded member keys) and self-service portal
+
+Adds two operator features aimed at running the gateway as a shared team
+gateway in a stateless deployment (Railway, Fly, a container platform):
+
+- **`INFERHUB_UPSTREAM` / `MEMBER_KEYS` env provisioning.** On boot the gateway
+  converges to the state declared in two environment variables, so a fresh
+  volume on a redeploy comes up already wired instead of requiring a manual
+  dashboard pass. `INFERHUB_UPSTREAM` registers an OpenAI-compatible upstream
+  node plus one connection to it; `MEMBER_KEYS` creates one engine key per
+  teammate with its own spend ceiling (USD), period, hard cutoff and model
+  allowlist. Both are idempotent: an existing node/connection/key (matched by
+  name) is left untouched, so a redeploy never rotates a secret a teammate is
+  already using or resets a budget mid-period. Fail-soft: a malformed blob is
+  logged and skipped rather than aborting the boot. Wired as an `fx.Invoke`
+  after the schema and vault migration (`internal/bootstrap`, `internal/app`).
+
+- **`GET /portal` self-service page.** A static, anonymous page where a member
+  pastes their own engine key and sees remaining budget (with a usage bar), the
+  per-window usage, the requests they have made per model, and the models their
+  key may call. It performs no privileged read of its own — every number comes
+  from `GET /v1/me/status` and `GET /v1/me/sessions`, authenticated with the
+  pasted key, so a key only ever sees its own spend. No third-party origins; the
+  key is kept in the tab's `sessionStorage` only (`internal/portal`).
+
+Verified with unit tests (`internal/bootstrap`, `internal/portal`), a full
+`go build ./...`, `go test ./internal/handlers/`, and an end-to-end smoke run:
+boot with the env vars created the keys with the exact micro-dollar ceiling and
+`hardCutoff=1`, the upstream node/connection persisted, `/portal` served, and a
+second boot created nothing (idempotent).

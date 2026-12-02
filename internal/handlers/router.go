@@ -16,6 +16,7 @@ import (
 	"9router/proxy/internal/handlerutil"
 	"9router/proxy/internal/middleware"
 	"9router/proxy/internal/observ"
+	"9router/proxy/internal/portal"
 	"9router/proxy/internal/usagetracker"
 	"9router/proxy/web"
 	"context"
@@ -744,6 +745,12 @@ func SetupServerRouter(r chi.Router, repo *db.Repo, ts *TokenSaverConfig) *chat.
 	// RequireApiKey (router.go:627-631), so an add route registered there would
 	// answer 401 to the browser that is supposed to open it.
 	r.Get("/add", webH.ServeHTTP)
+	// Teammate self-service portal: a static page that lets a member paste their
+	// own engine key and read their remaining budget and request history. It is
+	// anonymous on purpose (a form, not a data source) and performs no
+	// privileged read — every number comes from /v1/me/*, authenticated with the
+	// key the member presents, so a key only ever sees its own spend.
+	r.Get("/portal", portal.Handler())
 	r.Get("/combos", webH.ServeHTTP)
 	r.Get("/analytics", webH.ServeHTTP)
 	r.Get("/terminal", webH.ServeHTTP)

@@ -25,6 +25,11 @@ var DatabaseModule = fx.Module("database",
 	// startup side effect. As a Provide it would be rejected for returning
 	// only an error.
 	fx.Invoke(MigrateVault),
+	// Seed the upstream node and teammate keys declared in the environment
+	// (INFERHUB_UPSTREAM / MEMBER_KEYS). Runs after the schema and the vault
+	// migration so a credential written here is sealed the same way a
+	// dashboard-created one is. A no-op when neither variable is set.
+	fx.Invoke(RunBootstrap),
 )
 
 // ProvideDatabase initializes the global SQLite database and registers an OnStop lifecycle hook to close it cleanly.
