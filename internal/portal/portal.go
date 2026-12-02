@@ -318,6 +318,12 @@ const pageHTML = `<!doctype html>
   } catch(e){}
 
   $("key").addEventListener("keydown", function(e){ if (e.key === "Enter") load(); });
+
+  // The two buttons call load()/forget() from inline onclick handlers, which
+  // resolve against the global scope. Expose them explicitly so the page works
+  // whether or not the browser treats inline handlers as global lookups.
+  window.load = load;
+  window.forget = forget;
 })();
 </script>
 </body>
