@@ -16,23 +16,28 @@ import (
 	"9router/proxy/internal/log"
 )
 
-// ComboSpec declares a single combo the gateway builds from the upstream's live
-// model catalog, ordered cheapest first. It exists so a shared deployment can
-// expose one friendly model name (e.g. "tes") that always routes to the
-// least-expensive capable model without the operator hand-maintaining the list.
+// ComboSpec declares a combo the gateway builds from the upstream's live model
+// catalog, ordered cheapest first. It exists so a shared deployment can expose a
+// friendly model name that always routes to the least-expensive provider of that
+// model, without the operator hand-maintaining the member list.
+//
+// The members are chosen from whatever the upstream currently sells and priced
+// from its live catalog, so the combo tracks the market: today "deepseek-v4.1-flash"
+// may start at one provider, tomorrow at another — the order is rebuilt from the
+// prices in force when it is (re)provisioned.
 type ComboSpec struct {
-	// Name is the bare model id clients send, e.g. "tes".
-	Name string `json:"name"`
-	// Strategy is the combo routing strategy. "cascade" ranks members cheapest
-	// first and escalates on failure, which is the "always cheapest" behaviour;
-	// it is the default when empty.
+	// Name is the combo name clients send. Empty means "derive it": a single
+	// model uses that model id; several models use the node prefix.
+	Name string `json:"name,omitempty"`
+	// Models is the list of model ids (bare, as the upstream names them, e.g.
+	// "deepseek-v4.1-flash", "gpt-6.2-astra") this combo covers. Every provider
+	// selling a model is a member, ordered cheapest first; the combo escalates
+	// down that list on failure.
+	Models []string `json:"models"`
+	// Strategy is the combo routing strategy. "fallback" (the default) walks the
+	// member list in order — so with cheapest-first members it tries the cheapest
+	// and escalates on failure.
 	Strategy string `json:"strategy,omitempty"`
-	// PerFamily keeps one (cheapest) provider per model family so the combo
-	// offers variety (Claude, GPT, Gemini, DeepSeek, …) instead of a dozen
-	// near-identical resellers of the same cheapest model. Default true.
-	PerFamily *bool `json:"perFamily,omitempty"`
-	// MaxModels caps how many members land in the combo. 0 = no cap.
-	MaxModels int `json:"maxModels,omitempty"`
 }
 
 // inferModel is the subset of the upstream /v1/models entry the combo builder
@@ -45,129 +50,158 @@ type inferModel struct {
 	} `json:"pricing"`
 }
 
-// pricedModel is one candidate combo member with its blended price.
-type pricedModel struct {
-	id    string
-	fam   string
-	price float64
-	known bool
-}
-
-// ProvisionCombo builds (idempotently) the combo named spec.Name from the
-// upstream's live /v1/models catalog, ordered cheapest first. It is a no-op when
-// a combo of that name already exists, so a redeploy never rewrites a combo an
-// operator has since edited by hand.
-func ProvisionCombo(ctx context.Context, repo *db.Repo, spec ComboSpec, up UpstreamSpec) error {
+// ProvisionCombos builds or refreshes every combo in specs from the upstream's
+// live catalog. Safe to call repeatedly: an existing combo of the same name is
+// UPDATED (members re-ordered by current price, strategy re-applied) rather than
+// left stale or duplicated. That is what lets a periodic refresh keep the
+// "cheapest" choice correct as prices move.
+func ProvisionCombos(ctx context.Context, repo *db.Repo, specs []ComboSpec, up UpstreamSpec) error {
 	if repo == nil {
 		return errors.New("bootstrap: nil repo")
 	}
-	name := strings.TrimSpace(spec.Name)
-	if name == "" {
-		return errors.New("bootstrap: combo name is required")
-	}
 	if err := ValidateUpstreamSpec(up); err != nil {
-		return fmt.Errorf("bootstrap: combo needs a valid upstream: %w", err)
+		return fmt.Errorf("bootstrap: combos need a valid upstream: %w", err)
 	}
-	existing, err := repo.GetComboByName(name)
-	if err != nil {
-		return fmt.Errorf("bootstrap: read combo %q: %w", name, err)
-	}
-	if existing != nil {
-		log.Info("bootstrap", "combo already exists; leaving it untouched", "name", name)
+	if len(specs) == 0 {
 		return nil
 	}
-
 	cat, err := fetchUpstreamModels(ctx, up.BaseURL, up.APIKey)
 	if err != nil {
 		return fmt.Errorf("bootstrap: fetch upstream models: %w", err)
 	}
-	perFamily := boolOr(spec.PerFamily, true)
-	members := selectComboMembers(cat, up.Prefix, perFamily, spec.MaxModels)
-	if len(members) == 0 {
-		return errors.New("bootstrap: upstream returned no usable models for the combo")
+	for _, spec := range specs {
+		if err := applyCombo(repo, spec, up, cat); err != nil {
+			// One bad combo must not stop the others.
+			log.Error("bootstrap", "provision combo failed", "spec", spec.Name, "error", err)
+			continue
+		}
 	}
-	strategy := strings.TrimSpace(spec.Strategy)
-	if strategy == "" {
-		strategy = "cascade"
-	}
-	modelsJSON, err := json.Marshal(members)
-	if err != nil {
-		return fmt.Errorf("bootstrap: encode combo models: %w", err)
-	}
-	if err := repo.CreateCombo(uuid.New().String(), name, "", string(modelsJSON), strategy, ""); err != nil {
-		return fmt.Errorf("bootstrap: create combo %q: %w", name, err)
-	}
-	log.Info("bootstrap", "combo created", "name", name, "strategy", strategy, "members", len(members))
 	return nil
 }
 
-// selectComboMembers turns the upstream catalog into combo member ids ordered
-// cheapest first, each prefixed with the node prefix ("<prefix>/<model>").
-func selectComboMembers(cat []inferModel, prefix string, perFamily bool, max int) []string {
-	items := make([]pricedModel, 0, len(cat))
+// applyCombo builds one combo's members from the catalog and creates or updates
+// it. Members are every concrete provider variant of each requested model,
+// cheapest first; the auto-route bare entry (an id with no provider prefix) is
+// skipped because it is an alias, not a seller.
+func applyCombo(repo *db.Repo, spec ComboSpec, up UpstreamSpec, cat []inferModel) error {
+	targets := make([]string, 0, len(spec.Models))
+	for _, m := range spec.Models {
+		if t := strings.TrimSpace(m); t != "" {
+			targets = append(targets, t)
+		}
+	}
+	if len(targets) == 0 {
+		return errors.New("combo has no models")
+	}
+	members := buildCheapestMembers(cat, up.Prefix, targets)
+	if len(members) == 0 {
+		return fmt.Errorf("no upstream providers found for %v", targets)
+	}
+	name := comboNameFor(spec, targets, up.Prefix)
+	strategy := strings.TrimSpace(spec.Strategy)
+	if strategy == "" {
+		strategy = "fallback"
+	}
+	modelsJSON, err := json.Marshal(members)
+	if err != nil {
+		return fmt.Errorf("encode members: %w", err)
+	}
+
+	existing, err := repo.GetComboByName(name)
+	if err != nil {
+		return fmt.Errorf("read combo %q: %w", name, err)
+	}
+	if existing == nil {
+		if err := repo.CreateCombo(uuid.New().String(), name, "", string(modelsJSON), strategy, ""); err != nil {
+			return fmt.Errorf("create combo %q: %w", name, err)
+		}
+		log.Info("bootstrap", "combo created", "name", name, "strategy", strategy, "members", len(members), "cheapest", members[0])
+		return nil
+	}
+	// Refresh: keep the operator's kind/custom prompt, rewrite the ordered members
+	// and the strategy. Idempotent when the order has not changed.
+	kind := ""
+	if existing.Kind != nil {
+		kind = *existing.Kind
+	}
+	if err := repo.UpdateCombo(existing.ID, name, kind, string(modelsJSON), strategy, existing.CustomPrompt); err != nil {
+		return fmt.Errorf("update combo %q: %w", name, err)
+	}
+	log.Info("bootstrap", "combo refreshed", "name", name, "members", len(members), "cheapest", members[0])
+	return nil
+}
+
+// buildCheapestMembers returns "<prefix>/<provider>/<model>" entries for every
+// concrete provider of each requested model, cheapest blended price first. Models
+// are emitted in the requested order; within a model the providers are sorted
+// cheapest→priciest (unpriced last). Matching is case/./_/-insensitive so
+// "az/DeepSeek-V4.1-Flash" and "cb/deepseek-v4.1-flash" are recognised as the
+// same model.
+func buildCheapestMembers(cat []inferModel, prefix string, targets []string) []string {
+	groups := make(map[string][]inferModel, len(cat))
 	for _, m := range cat {
 		id := strings.TrimSpace(m.ID)
-		if id == "" {
+		if id == "" || !strings.Contains(id, "/") {
+			// A bare id with no provider prefix is the auto-route alias, not a
+			// concrete seller — skip it so we only list real providers.
 			continue
 		}
-		items = append(items, pricedModel{
-			id:    id,
-			fam:   modelFamily(id),
-			price: m.Pricing.MinAskIn + m.Pricing.MinAskOut,
-			known: m.Pricing.MinAskIn > 0 || m.Pricing.MinAskOut > 0,
-		})
+		bare := id[strings.LastIndex(id, "/")+1:]
+		key := normalizeModelKey(bare)
+		groups[key] = append(groups[key], m)
 	}
 
-	chosen := items
-	if perFamily {
-		best := make(map[string]pricedModel, len(items))
-		for _, it := range items {
-			if cur, ok := best[it.fam]; !ok || cheaper(it, cur) {
-				best[it.fam] = it
-			}
+	out := make([]string, 0, len(targets)*2)
+	for _, target := range targets {
+		variants := groups[normalizeModelKey(target)]
+		if len(variants) == 0 {
+			continue
 		}
-		chosen = make([]pricedModel, 0, len(best))
-		for _, it := range best {
-			chosen = append(chosen, it)
+		sort.SliceStable(variants, func(i, j int) bool { return cheaperModel(variants[i], variants[j]) })
+		for _, v := range variants {
+			out = append(out, prefix+"/"+strings.TrimSpace(v.ID))
 		}
-	}
-
-	sort.SliceStable(chosen, func(i, j int) bool { return cheaper(chosen[i], chosen[j]) })
-	if max > 0 && len(chosen) > max {
-		chosen = chosen[:max]
-	}
-	out := make([]string, 0, len(chosen))
-	for _, it := range chosen {
-		out = append(out, prefix+"/"+it.id)
 	}
 	return out
 }
 
-// cheaper reports whether a should rank before b: priced before unpriced, then
-// lower blended price first, then id for a stable tiebreak.
-func cheaper(a, b pricedModel) bool {
-	if a.known != b.known {
-		return a.known
+// cheaperModel reports whether a should rank before b: priced before unpriced,
+// then lower blended price (min ask in + min ask out) first, then id for a stable
+// tiebreak.
+func cheaperModel(a, b inferModel) bool {
+	ak := a.Pricing.MinAskIn > 0 || a.Pricing.MinAskOut > 0
+	bk := b.Pricing.MinAskIn > 0 || b.Pricing.MinAskOut > 0
+	if ak != bk {
+		return ak
 	}
-	if a.known && a.price != b.price {
-		return a.price < b.price
+	if ak {
+		ap := a.Pricing.MinAskIn + a.Pricing.MinAskOut
+		bp := b.Pricing.MinAskIn + b.Pricing.MinAskOut
+		if ap != bp {
+			return ap < bp
+		}
 	}
-	return a.id < b.id
+	return a.ID < b.ID
 }
 
-// modelFamily reduces an upstream model id to a family key that collapses the
-// same model sold by different providers into one group, so perFamily picks a
-// single cheapest reseller. It lowercases and treats '.', '_' and '-' as equal,
-// which is what folds "az/DeepSeek-V4.1-Flash" and "cb/deepseek-v4.1-flash"
-// (same model, different providers) together, and "claude-haiku-5.5" (kiro)
-// with "claude-haiku-5-5" (cc).
-func modelFamily(id string) string {
-	base := id
-	if i := strings.LastIndex(id, "/"); i >= 0 {
-		base = id[i+1:]
+// normalizeModelKey folds a bare model id to a comparison key: lowercase, and
+// '.', '_' and '-' treated as equal. It is what lets the catalogue's
+// "DeepSeek-V4.1-Flash" match a spec's "deepseek-v4.1-flash".
+func normalizeModelKey(s string) string {
+	return strings.NewReplacer(".", "-", "_", "-").Replace(strings.ToLower(strings.TrimSpace(s)))
+}
+
+// comboNameFor resolves the combo name: an explicit spec.Name wins, otherwise a
+// single-model spec uses that model id (so "deepseek-v4.1-flash" names itself)
+// and a multi-model spec uses the node prefix.
+func comboNameFor(spec ComboSpec, targets []string, prefix string) string {
+	if n := strings.TrimSpace(spec.Name); n != "" {
+		return n
 	}
-	base = strings.ToLower(base)
-	return strings.NewReplacer(".", "-", "_", "-").Replace(base)
+	if len(targets) == 1 {
+		return targets[0]
+	}
+	return prefix
 }
 
 // fetchUpstreamModels GETs <baseURL>/models with the upstream key and decodes the

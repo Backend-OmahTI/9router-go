@@ -42,3 +42,11 @@ second boot created nothing (idempotent).
   allowlist — reach keys an earlier boot created, without rotating the secret a
   teammate is already using. Per field: an entry that omits the budget or the
   allowlist leaves the stored value alone.
+
+- **`CURATED_COMBOS` + `COMBO_REFRESH_MINUTES` — cheapest-first combos that track
+  live prices.** Each combo's members are every provider of the listed model(s),
+  ordered cheapest-first from the upstream's live catalog, with strategy
+  `fallback` (try the cheapest, escalate on failure). The set is rebuilt at boot
+  and then every N minutes so the cheapest choice follows price moves instead of
+  freezing at boot. Idempotent: an existing combo is updated in place, not
+  duplicated.
